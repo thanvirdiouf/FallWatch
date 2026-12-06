@@ -11,7 +11,7 @@
 //  MPU-6050 driver (raw registers, no library) + software fall detector
 //
 //  Fall = [optional free-fall dip] -> impact spike -> settle -> lying still
-//         with the wrist at a new angle.
+//         with optional supporting evidence from wrist orientation.
 //  The hardware free-fall registers of the MPU-6050 are undocumented in later
 //  datasheets, so detection is done in software at 100 Hz.
 // ============================================================================
@@ -40,29 +40,43 @@ class Mpu6050 {
     whoAmI_ = who;
     if (who == 0x00 || who == 0xFF) return false;   // nothing answered
     // Clones answer 0x70/0x72/0x98 instead of 0x68 - they work the same.
-    write8(0x6B, 0x80); delay(100);      // PWR_MGMT_1: reset
-    write8(0x6B, 0x01); delay(10);       // wake, clock = gyro X PLL
-    write8(0x1A, 0x03);                  // CONFIG: DLPF 44 Hz
-    write8(0x19, 9);                     // SMPLRT_DIV: 1 kHz / (1+9) = 100 Hz
-    write8(0x1B, 0x08);                  // GYRO_CONFIG: +-500 dps (65.5 LSB/dps)
-    write8(0x1C, 0x10);                  // ACCEL_CONFIG: +-8 g (4096 LSB/g)
-    write8(0x37, 0x20);                  // INT_PIN_CFG: latch INT until read
-    write8(0x38, 0x00);                  // INT_ENABLE: none for now (polling)
-    return true;
+    if (!write8(0x6B, 0x80)) return false;
+    delay(100);
+    if (!write8(0x6B, 0x01)) return false;
+    delay(10);
+    return write8(0x1A, 0x03) &&  // DLPF, 1 kHz base
+           write8(0x19, 9) &&     // 100 Hz
+           write8(0x1B, 0x08) &&  // +/-500 dps
+           write8(0x1C, 0x10) &&  // +/-8 g
+           write8(0x38, 0x00) && resetFifo();
   }
 
-  bool read(ImuSample& s) {
-    uint8_t b[14];
-    wire_->beginTransmission(addr_);
-    wire_->write(0x3B);                  // ACCEL_XOUT_H
-    if (wire_->endTransmission(false) != 0) return false;
-    if (wire_->requestFrom((int)addr_, 14) != 14) return false;
-    for (int i = 0; i < 14; i++) b[i] = wire_->read();
-    auto w = [&](int i) { return (int16_t)((b[i] << 8) | b[i + 1]); };
-    s.ax = w(0) / 4096.0f;  s.ay = w(2) / 4096.0f;  s.az = w(4) / 4096.0f;
-    s.gx = w(8) / 65.5f;    s.gy = w(10) / 65.5f;   s.gz = w(12) / 65.5f;
-    s.accMag  = sqrtf(s.ax * s.ax + s.ay * s.ay + s.az * s.az);
-    s.gyroMag = sqrtf(s.gx * s.gx + s.gy * s.gy + s.gz * s.gz);
+  // FIFO contains accel XYZ then gyro XYZ, 12 bytes per sample.
+  bool resetFifo() {
+    return write8(0x23, 0) && write8(0x6A, 0) &&
+           write8(0x6A, 0x04) && write8(0x6A, 0x40) &&
+           write8(0x23, 0x78);
+  }
+
+  // Returns -1 for a communication failure or overflow. Partial packets
+  // are left in the FIFO until the next poll.
+  int packets() {
+    uint8_t status, count[2];
+    if (!readBytes(0x3A, &status, 1) ||
+        !readBytes(0x72, count, 2)) return -1;
+    unsigned bytes = (unsigned(count[0]) << 8) | count[1];
+    if ((status & 0x10) || bytes >= 1024) return -1;
+    return bytes / 12;
+  }
+
+  bool readFifo(ImuSample& s) {
+    uint8_t b[12];
+    if (!readBytes(0x74, b, sizeof(b))) return false;
+    auto w = [&](int i) { return int16_t((b[i] << 8) | b[i+1]); };
+    s.ax = w(0) / 4096.0f; s.ay = w(2) / 4096.0f; s.az = w(4) / 4096.0f;
+    s.gx = w(6) / 65.5f; s.gy = w(8) / 65.5f; s.gz = w(10) / 65.5f;
+    s.accMag = sqrtf(s.ax*s.ax + s.ay*s.ay + s.az*s.az);
+    s.gyroMag = sqrtf(s.gx*s.gx + s.gy*s.gy + s.gz*s.gz);
     return true;
   }
 
@@ -73,11 +87,19 @@ class Mpu6050 {
   uint8_t addr_ = MPU_ADDR;
   uint8_t whoAmI_ = 0;
 
-  void write8(uint8_t reg, uint8_t v) {
+  bool write8(uint8_t reg, uint8_t v) {
     wire_->beginTransmission(addr_);
     wire_->write(reg);
     wire_->write(v);
-    wire_->endTransmission();
+    return wire_->endTransmission() == 0;
+  }
+  bool readBytes(uint8_t reg, uint8_t* out, size_t n) {
+    wire_->beginTransmission(addr_);
+    wire_->write(reg);
+    if (wire_->endTransmission(false) != 0) return false;
+    if (wire_->requestFrom((int)addr_, (int)n) != n) return false;
+    for (size_t i = 0; i < n; ++i) out[i] = wire_->read();
+    return true;
   }
   uint8_t read8(uint8_t reg) {
     wire_->beginTransmission(addr_);
@@ -152,8 +174,10 @@ class FallDetector {
     lastStillFrac = total_ ? (float)still_ / total_ : 0;
     lastAngleDeg = angleBetween(pre_, sum_);
     bool still = lastStillFrac >= STILL_FRACTION;
-    bool turned = !REQUIRE_ORIENT_CHANGE || lastAngleDeg >= ORIENT_MIN_DEG;
-    lastConfirmed = still && turned;
+    bool turned = lastAngleDeg >= ORIENT_MIN_DEG;
+    bool enoughSamples = total_ >= STILL_WINDOW_MS / IMU_SAMPLE_MS * 8 / 10;
+    lastConfirmed = enoughSamples && (REQUIRE_ORIENT_CHANGE ? (still && turned) :
+        (still || (turned && lastHadFreefall && lastStillFrac >= STILL_WITH_TURN)));
     lastEventAt = now;
     eventCount++;
     return lastConfirmed;

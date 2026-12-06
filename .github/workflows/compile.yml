@@ -1,0 +1,18 @@
+name: Compile firmware
+on:
+  push:
+    branches: [main, hardware-firmware-improvements]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - run: arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      - run: arduino-cli core install esp32:esp32@3.3.0 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      - run: arduino-cli lib install "Adafruit SSD1306" "Adafruit GFX Library" "TinyGPSPlus"
+      - run: arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3 FallWatch
+      - run: arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3 HardwareTest
+      - run: python tools/draw_schematic.py && git diff --exit-code -- docs/schematic.svg

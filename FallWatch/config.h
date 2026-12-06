@@ -15,12 +15,12 @@
 #include <Arduino.h>
 
 // ---------------------------------------------------------------------------
-//  Pin map  (see WIRING.md)
+//  Pin map (see README.md and docs/schematic.svg)
 // ---------------------------------------------------------------------------
 #define PIN_SD_CS      D0    // GPIO1  -> SD module CS
-#define PIN_MOTOR      D1    // GPIO2  -> 1k resistor -> transistor base/gate
-#define PIN_BUTTON     D2    // GPIO3  -> push button -> GND (internal pull-up)
-#define PIN_IMU_INT    D3    // GPIO4  <- MPU-6050 INT (reserved for wake-on-motion)
+#define PIN_MOTOR      D1    // GPIO2  -> 100 ohm resistor -> MOSFET gate
+#define PIN_BUTTON     D3    // GPIO4  -> push button -> GND (internal pull-up)
+// D2/GPIO3 is a strapping pin; leave it and MPU INT disconnected.
 #define PIN_I2C_SDA    D4    // GPIO5  <-> OLED SDA + MPU-6050 SDA
 #define PIN_I2C_SCL    D5    // GPIO6  -> OLED SCL + MPU-6050 SCL
 #define PIN_GPS_TX     D6    // GPIO43 (XIAO TX) -> GPS RX
@@ -35,8 +35,8 @@
 #define OLED_ADDR        0x3C     // try 0x3D if the screen stays blank
 #define MPU_ADDR         0x68     // AD0 -> GND. (0x69 if AD0 -> 3V3)
 #define GPS_BAUD         9600     // NEO-6M factory default
-#define I2C_CLOCK_HZ     400000
-#define SD_SPI_HZ        10000000
+#define I2C_CLOCK_HZ     100000
+#define SD_SPI_HZ        4000000
 
 // ---------------------------------------------------------------------------
 //  Files on the micro SD card (FAT32)
@@ -69,8 +69,11 @@
 #define STILL_ACC_DEV_G        0.20f   // | |a| - 1g | below this = still
 #define STILL_GYRO_DPS         35.0f   // rotation below this = still
 #define STILL_FRACTION         0.70f   // share of still samples needed
-#define REQUIRE_ORIENT_CHANGE  true    // wrist must end up at a different angle
+#define REQUIRE_ORIENT_CHANGE  false   // orientation is optional supporting evidence
 #define ORIENT_MIN_DEG         35.0f
+#define STILL_WITH_TURN        0.55f   // exploratory threshold; validate with recorded data
+#define IMU_STALE_MS           250
+#define IMU_RETRY_MS           1000
 
 #define FALL_CANCEL_SECONDS    30      // time to press the button before alarm
 

@@ -30,6 +30,10 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <TinyGPS++.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
 
 #include "config.h"
 #include "helpers.h"
@@ -39,7 +43,7 @@
 // ---------------------------------------------------------------------------
 //  Objects
 // ---------------------------------------------------------------------------
-Adafruit_SSD1306 display(128, 64, &Wire, -1);
+Adafruit_SSD1306 display(128, 64, &Wire, -1, I2C_CLOCK_HZ, I2C_CLOCK_HZ);
 HardwareSerial   GPSSerial(1);
 TinyGPSPlus      gps;
 Mpu6050          imu;
@@ -67,6 +71,8 @@ const uint8_t AL_NONE = 0, AL_COUNTDOWN = 1, AL_ACTIVE = 2;
 uint8_t alertState = AL_NONE;
 uint32_t alertStart = 0, lastAlertBuzz = 0;
 double alertLat = 0, alertLon = 0;
+bool alertFix = false;
+FallDetector alertDiagnostics;
 
 // position
 bool haveFix = false, headingValid = false;
@@ -81,10 +87,72 @@ float nearDist = 0, remainM = 0, bearingDeg = 0, targetX = 0, targetY = 0;
 bool goToRoad = false;
 
 // timing
-uint32_t lastImu = 0, lastDraw = 0, lastNav = 0, lastTrackLog = 0;
+uint32_t lastDraw = 0, lastNav = 0, lastTrackLog = 0;
 uint32_t imuErrors = 0;
 bool ignoreUntilRelease = false;
 ImuSample lastSample{};
+// Only the acquisition task owns the MPU and live detector. Queue copies
+// isolate the UI from concurrent writes. The mutex protects all I2C transfers.
+struct ImuReport {
+  ImuSample sample;
+  FallDetector detector;
+  uint32_t errors, receivedAt;
+  bool healthy;
+};
+SemaphoreHandle_t i2cMutex = nullptr;
+QueueHandle_t imuReports = nullptr, fallEvents = nullptr;
+uint32_t lastImuReport = 0;
+
+void imuTask(void*) {
+  ImuReport report{};
+  bool ready = false, clockValid = false;
+  uint32_t sampleAt = 0, lastGood = 0, retryAt = 0;
+  for (;;) {
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+      uint32_t now = millis();
+      if (!ready && (int32_t)(now - retryAt) >= 0) {
+        ready = imu.begin(Wire, MPU_ADDR);
+        retryAt = millis() + IMU_RETRY_MS;
+        lastGood = millis();
+        clockValid = false;
+        report.detector = FallDetector{};
+        if (!ready) ++report.errors;
+      }
+      if (ready) {
+        int n = imu.packets();
+        bool ok = n >= 0;
+        if (n > 0 && !clockValid) {
+          sampleAt = now - uint32_t(n) * IMU_SAMPLE_MS;
+          clockValid = true;
+        }
+        for (int i = 0; i < n && ok; ++i) {
+          ok = imu.readFifo(report.sample);
+          if (!ok) break;
+          sampleAt += IMU_SAMPLE_MS;
+          lastGood = millis();
+          if (report.detector.update(report.sample, sampleAt)) {
+            if (xQueueSend(fallEvents, &report.detector, 0) != pdTRUE)
+              ++report.errors;
+          }
+        }
+        if (!ok || millis() - lastGood > IMU_STALE_MS) {
+          ++report.errors;
+          ready = false;
+          retryAt = millis() + IMU_RETRY_MS;
+          clockValid = false;
+          report.detector = FallDetector{};
+          Serial.println("IMU stream lost; retrying");
+        }
+      }
+      xSemaphoreGive(i2cMutex);
+    }
+    report.healthy = ready && clockValid && millis() - lastGood <= IMU_STALE_MS;
+    report.receivedAt = lastGood;
+    xQueueOverwrite(imuReports, &report);
+    vTaskDelay(pdMS_TO_TICKS(IMU_SAMPLE_MS));
+  }
+}
+
 
 // ============================================================================
 //  Setup
@@ -96,13 +164,15 @@ void setup() {
 
   button.begin(PIN_BUTTON);
   vib.begin(PIN_MOTOR);
-  pinMode(PIN_IMU_INT, INPUT);
+
 
   // I2C: OLED + MPU-6050
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(I2C_CLOCK_HZ);
 
-  oledOk = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  Wire.setTimeOut(30);
+  Wire.beginTransmission(OLED_ADDR);
+  oledOk = Wire.endTransmission() == 0 && display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR, true, false);
   if (oledOk) {
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
@@ -117,8 +187,13 @@ void setup() {
     Serial.println("OLED not found - check SDA/SCL and address");
   }
 
-  imuOk = imu.begin(Wire, MPU_ADDR);
-  Serial.printf("MPU-6050: %s (WHO_AM_I=0x%02X)\n", imuOk ? "OK" : "NOT FOUND", imu.whoAmI());
+  i2cMutex = xSemaphoreCreateMutex();
+  imuReports = xQueueCreate(1, sizeof(ImuReport));
+  fallEvents = xQueueCreate(4, sizeof(FallDetector));
+  if (!i2cMutex || !imuReports || !fallEvents ||
+      xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 3, nullptr, 0) != pdPASS) {
+    Serial.println("IMU task creation failed; fall detection unavailable");
+  }
 
   // GPS on UART1
   GPSSerial.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
@@ -145,7 +220,7 @@ void setup() {
   if (homeSet && !proj.valid) proj.set(homeLat, homeLon);
 
   vib.pulse(80);
-  lastImu = millis();
+
 }
 
 // ============================================================================
@@ -157,19 +232,27 @@ void loop() {
   // 1. GPS
   while (GPSSerial.available()) gps.encode(GPSSerial.read());
   if (gps.location.isUpdated()) onGpsUpdate();
-  if (haveFix && gps.location.age() > 5000) haveFix = false;
+  if (haveFix && gps.location.age() > 5000) { haveFix = false; headingValid = false; }
 
-  // 2. IMU + fall detection at 100 Hz
-  if (imuOk && now - lastImu >= IMU_SAMPLE_MS) {
-    lastImu += IMU_SAMPLE_MS;
-    if (now - lastImu > 100) lastImu = now;      // fell behind (e.g. SD write)
-    if (imu.read(lastSample)) {
-      if (DEBUG_IMU) Serial.printf("acc:%.2f gyro:%.0f\n", lastSample.accMag, lastSample.gyroMag / 100.0f);
-      if (fall.update(lastSample, now) && alertState == AL_NONE) startAlert(now);
-    } else {
-      imuErrors++;
+  // 2. Read task reports and deliver confirmed events on the UI thread.
+  ImuReport report;
+  if (imuReports && xQueueReceive(imuReports, &report, 0) == pdTRUE) {
+    lastSample = report.sample;
+    fall = report.detector;
+    imuErrors = report.errors;
+    lastImuReport = report.receivedAt;
+    imuOk = report.healthy;
+    if (DEBUG_IMU) Serial.printf("acc:%.2f gyro:%.2f\n", lastSample.accMag, lastSample.gyroMag);
+  }
+  if (now - lastImuReport > IMU_STALE_MS && (int32_t)(now - lastImuReport) > 0) imuOk = false;
+  FallDetector event;
+  while (fallEvents && xQueueReceive(fallEvents, &event, 0) == pdTRUE) {
+    if (alertState == AL_NONE) {
+      alertDiagnostics = event;
+      startAlert(millis());
     }
   }
+  now = millis();
 
   // 3. Button
   handleButton(button.poll(now), now);
@@ -195,15 +278,17 @@ void loop() {
 //  GPS
 // ============================================================================
 void onGpsUpdate() {
-  if (!gps.location.isValid()) return;
+  if (!gps.location.isValid() || gps.location.age() > 5000) return;
+  if (!isfinite(gps.location.lat()) || !isfinite(gps.location.lng()) ||
+      fabs(gps.location.lat()) > 90 || fabs(gps.location.lng()) > 180) return;
   haveFix = true;
   curLat = gps.location.lat();
   curLon = gps.location.lng();
   if (!proj.valid) proj.set(curLat, curLon);      // no map and no home yet
   proj.toXY(curLat, curLon, posX, posY);
 
-  speedKmph = gps.speed.isValid() ? gps.speed.kmph() : 0;
-  if (gps.course.isValid() && speedKmph >= HEADING_MIN_KMPH) {
+  speedKmph = gps.speed.isValid() && gps.speed.age() <= 5000 ? gps.speed.kmph() : 0;
+  if (gps.course.isValid() && gps.course.age() <= 5000 && speedKmph >= HEADING_MIN_KMPH) {
     headingDeg = gps.course.deg();
     headingValid = true;
   } else {
@@ -222,9 +307,13 @@ void loadHomeFile() {
   f.close();
   int comma = line.indexOf(',');
   if (comma < 0) return;
-  double la = line.substring(0, comma).toDouble();
-  double lo = line.substring(comma + 1).toDouble();
-  if (la == 0 && lo == 0) return;
+  String latText = line.substring(0, comma), lonText = line.substring(comma + 1);
+  latText.trim(); lonText.trim();
+  char *endLat, *endLon;
+  const char *lp = latText.c_str(), *op = lonText.c_str();
+  double la = strtod(lp, &endLat), lo = strtod(op, &endLon);
+  if (endLat == lp || endLon == op || *endLat || *endLon ||
+      !isfinite(la) || !isfinite(lo) || fabs(la) > 90 || fabs(lo) > 180) return;
   homeLat = la; homeLon = lo; homeSet = true;
   Serial.printf("Home from %s: %.6f,%.6f\n", HOME_FILE, homeLat, homeLon);
 }
@@ -289,9 +378,10 @@ void startAlert(uint32_t now) {
   alertState = AL_COUNTDOWN;
   alertStart = now;
   lastAlertBuzz = 0;
-  alertLat = curLat; alertLon = curLon;
+  alertFix = haveFix && gps.location.isValid() && gps.location.age() <= 5000;
+  alertLat = alertFix ? curLat : NAN; alertLon = alertFix ? curLon : NAN;
   Serial.printf("FALL? peak=%.1fg still=%.0f%% angle=%.0f freefall=%d\n",
-                fall.lastPeakG, fall.lastStillFrac * 100, fall.lastAngleDeg, fall.lastHadFreefall);
+                alertDiagnostics.lastPeakG, alertDiagnostics.lastStillFrac * 100, alertDiagnostics.lastAngleDeg, alertDiagnostics.lastHadFreefall);
   logFall("detected");
 }
 
@@ -359,8 +449,8 @@ void logFall(const char* status) {
   char ts[32], line[160];
   utcStamp(ts, sizeof(ts));
   snprintf(line, sizeof(line), "%s,%.7f,%.7f,%d,%.2f,%.2f,%.0f,%s",
-           ts, alertLat, alertLon, haveFix ? 1 : 0,
-           fall.lastPeakG, fall.lastStillFrac, fall.lastAngleDeg, status);
+           ts, alertLat, alertLon, alertFix ? 1 : 0,
+           alertDiagnostics.lastPeakG, alertDiagnostics.lastStillFrac, alertDiagnostics.lastAngleDeg, status);
   appendLine(FALL_LOG_FILE, "date_utc,time_utc,lat,lon,fix,peak_g,still_frac,angle_deg,status", line);
 }
 
@@ -381,6 +471,12 @@ void drawScreen(uint32_t now) {
   display.setTextSize(1);
 
   if (alertState != AL_NONE)      drawAlert(now);
+  else if (!imuOk) {
+    display.setCursor(0, 4); display.println("IMU FAULT");
+    display.println("Fall detection off");
+    display.printf("Errors: %lu", (unsigned long)imuErrors);
+    display.setCursor(0, 45); display.println("Check sensor/wiring");
+  }
   else if (screen == SCR_MAP)     drawMap();
   else if (screen == SCR_NAV)     drawNav();
   else                            drawStatus(now);
@@ -389,7 +485,10 @@ void drawScreen(uint32_t now) {
   uint32_t held = button.heldMs(now);
   if (held > 300) display.fillRect(0, 63, (int)min<uint32_t>(128, held * 128 / 3000), 1, SSD1306_WHITE);
 
-  display.display();
+  if (i2cMutex && xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+    display.display();
+    xSemaphoreGive(i2cMutex);
+  } else if (!i2cMutex) display.display();
 }
 
 // Arrow centred on (cx,cy) pointing at angle deg (0 = up, clockwise)
@@ -628,8 +727,11 @@ void drawAlert(uint32_t now) {
     display.setTextColor(SSD1306_WHITE);
     display.setTextSize(1);
     display.setCursor(0, 24); display.print("Fall detected at:");
-    display.setCursor(0, 34); display.printf("%.6f", alertLat);
-    display.setCursor(0, 44); display.printf("%.6f", alertLon);
+    display.setCursor(0, 34);
+    if (alertFix) {
+      display.printf("%.6f", alertLat);
+      display.setCursor(0, 44); display.printf("%.6f", alertLon);
+    } else display.print("No valid GPS fix");
     display.setCursor(0, 55); display.print("Hold 3s to clear");
   }
 }

@@ -29,7 +29,7 @@
 // Same pins as FallWatch/config.h
 #define PIN_SD_CS    D0
 #define PIN_MOTOR    D1
-#define PIN_BUTTON   D2
+#define PIN_BUTTON   D3
 #define PIN_I2C_SDA  D4
 #define PIN_I2C_SCL  D5
 #define PIN_GPS_TX   D6
@@ -38,7 +38,7 @@
 #define PIN_SPI_MISO D9
 #define PIN_SPI_MOSI D10
 
-Adafruit_SSD1306 display(128, 64, &Wire, -1);
+Adafruit_SSD1306 display(128, 64, &Wire, -1, 100000, 100000);
 HardwareSerial GPSSerial(1);
 TinyGPSPlus gps;
 
@@ -49,8 +49,8 @@ uint32_t gpsBytes = 0;
 int i2cCount = 0;
 uint8_t i2cAddr[8];
 
-void mpuWrite(uint8_t reg, uint8_t v) {
-  Wire.beginTransmission(0x68); Wire.write(reg); Wire.write(v); Wire.endTransmission();
+bool mpuWrite(uint8_t reg, uint8_t v) {
+  Wire.beginTransmission(0x68); Wire.write(reg); Wire.write(v); return Wire.endTransmission() == 0;
 }
 
 float readAccMag() {
@@ -76,7 +76,8 @@ void setup() {
 
   // ---- I2C scan
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  Wire.setClock(400000);
+  Wire.setClock(100000);
+  Wire.setTimeOut(30);
   for (uint8_t a = 1; a < 127; a++) {
     Wire.beginTransmission(a);
     if (Wire.endTransmission() == 0) {
@@ -87,7 +88,8 @@ void setup() {
   if (i2cCount == 0) Serial.println("No I2C devices! Check SDA=D4, SCL=D5, 3V3, GND");
 
   // ---- OLED
-  oledOk = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  Wire.beginTransmission(0x3C);
+  oledOk = Wire.endTransmission() == 0 && display.begin(SSD1306_SWITCHCAPVCC, 0x3C, true, false);
   Serial.printf("OLED: %s\n", oledOk ? "OK" : "FAILED (try address 0x3D)");
 
   // ---- MPU-6050
@@ -95,8 +97,7 @@ void setup() {
   if (Wire.requestFrom(0x68, 1) == 1) whoAmI = Wire.read();
   mpuOk = (whoAmI != 0 && whoAmI != 0xFF);
   if (mpuOk) {
-    mpuWrite(0x6B, 0x01);   // wake
-    mpuWrite(0x1C, 0x10);   // +-8 g
+    mpuOk = mpuWrite(0x6B, 0x01) && mpuWrite(0x1C, 0x10); // wake, +/-8 g
   }
   Serial.printf("MPU-6050: %s WHO_AM_I=0x%02X (0x68 genuine, 0x70/0x72/0x98 clones are fine)\n",
                 mpuOk ? "OK" : "FAILED", whoAmI);
@@ -106,7 +107,7 @@ void setup() {
 
   // ---- SD
   SPI.begin(PIN_SPI_SCK, PIN_SPI_MISO, PIN_SPI_MOSI, PIN_SD_CS);
-  sdOk = SD.begin(PIN_SD_CS, SPI, 10000000);
+  sdOk = SD.begin(PIN_SD_CS, SPI, 4000000);
   if (sdOk) {
     cardMB = (unsigned long)(SD.cardSize() / (1024 * 1024));
     mapOk = SD.exists("/map.bin");
@@ -116,7 +117,7 @@ void setup() {
     Serial.printf("SD: OK, %lu MB, write %s, map.bin %s\n", cardMB, writeOk ? "ok" : "FAILED",
                   mapOk ? "found" : "missing");
   } else {
-    Serial.println("SD: FAILED - card inserted? FAT32? module powered with 5V or regulator bypassed?");
+    Serial.println("SD: FAILED - card inserted? FAT32? native 3.3V SD breakout powered correctly?");
   }
 
   // ---- Motor
@@ -139,6 +140,7 @@ void loop() {
   last = millis();
 
   float acc = mpuOk ? readAccMag() : -1;
+  if (acc < 0) Serial.println("MPU read failure");
 
   Serial.printf("acc=%.2fg  gps bytes=%lu sats=%d fix=%s  button=%s\n", acc, (unsigned long)gpsBytes,
                 (int)gps.satellites.value(), gps.location.isValid() ? "yes" : "no",
@@ -152,7 +154,7 @@ void loop() {
   display.print("I2C:");
   for (int i = 0; i < i2cCount; i++) display.printf(" %02X", i2cAddr[i]);
   display.setCursor(0, 11);
-  display.printf("MPU %s |a|=%.2fg", mpuOk ? "ok" : "ERR", acc);
+  display.printf("MPU %s |a|=%.2fg", mpuOk && acc >= 0 ? "ok" : "ERR", acc);
   display.setCursor(0, 22);
   if (gpsBytes == 0) display.print("GPS: no data (TX/RX?)");
   else display.printf("GPS %dsat %s", (int)gps.satellites.value(), gps.location.isValid() ? "FIX" : "no fix");

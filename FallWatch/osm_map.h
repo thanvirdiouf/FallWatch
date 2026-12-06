@@ -98,6 +98,15 @@ class OsmMap {
         memcmp(hdr.magic, "WMAP", 4) != 0 || hdr.version != 1) {
       error = "bad map header"; f.close(); return false;
     }
+    uint64_t expected = sizeof(MapHeader) + uint64_t(hdr.nodeCount) * sizeof(MapNode)
+        + uint64_t(hdr.wayCount) * 4 + uint64_t(hdr.refCount) * 4;
+    if (!hdr.nodeCount || !hdr.wayCount || !hdr.refCount || expected != f.size() ||
+        hdr.nodeCount > INT32_MAX || hdr.homeNode < 0 || uint32_t(hdr.homeNode) >= hdr.nodeCount ||
+        hdr.originLatE7 < -900000000 || hdr.originLatE7 > 900000000 ||
+        hdr.originLonE7 < -1800000000 || hdr.originLonE7 > 1800000000 ||
+        uint64_t(hdr.wayCount) * sizeof(MapWay) > SIZE_MAX) {
+      error = "invalid map dimensions"; f.close(); return false;
+    }
     nodes = (MapNode*) bigAlloc(sizeof(MapNode) * (size_t)hdr.nodeCount);
     ways  = (MapWay*)  bigAlloc(sizeof(MapWay)  * (size_t)hdr.wayCount);
     refs  = (uint32_t*)bigAlloc(sizeof(uint32_t) * (size_t)hdr.refCount);
@@ -106,6 +115,30 @@ class OsmMap {
     size_t nb = sizeof(MapNode) * (size_t)hdr.nodeCount;
     if (f.read((uint8_t*)nodes, nb) != nb) { error = "short node table"; f.close(); unload(); return false; }
 
+    for (uint32_t i = 0; i < hdr.nodeCount; ++i) {
+      int32_t parent = nodes[i].parent;
+      if (parent < -2 || (parent >= 0 && uint32_t(parent) >= hdr.nodeCount) ||
+          parent == int32_t(i) || (parent == -1 && i != uint32_t(hdr.homeNode)) ||
+          (parent >= 0 && (nodes[parent].parent == -2 || nodes[parent].dist > nodes[i].dist))) {
+        error = "invalid route parent"; f.close(); unload(); return false;
+      }
+    }
+    if (nodes[hdr.homeNode].parent != -1) {
+      error = "invalid home node"; f.close(); unload(); return false;
+    }
+    // Equal rounded distances are legal; explicitly detect cycles in parent chains.
+    uint8_t* marks = (uint8_t*)calloc(hdr.nodeCount, 1);
+    if (!marks) { error = "route validation memory"; f.close(); unload(); return false; }
+    for (uint32_t i = 0; i < hdr.nodeCount; ++i) {
+      int32_t cur = i;
+      while (cur >= 0 && !marks[cur]) { marks[cur] = 1; cur = nodes[cur].parent; }
+      if (cur >= 0 && marks[cur] == 1) {
+        free(marks); error = "route cycle"; f.close(); unload(); return false;
+      }
+      cur = i;
+      while (cur >= 0 && marks[cur] == 1) { marks[cur] = 2; cur = nodes[cur].parent; }
+    }
+    free(marks);
     uint32_t r = 0;
     for (uint32_t w = 0; w < hdr.wayCount; w++) {
       uint8_t h[4];
@@ -114,7 +147,7 @@ class OsmMap {
       mw.type = h[0];
       mw.n = (uint16_t)(h[2] | (h[3] << 8));
       mw.first = r;
-      if (r + mw.n > hdr.refCount) { error = "ref overflow"; f.close(); unload(); return false; }
+      if (mw.type > ROAD_PATH || mw.n < 2 || mw.n > hdr.refCount - r) { error = "ref overflow"; f.close(); unload(); return false; }
       size_t bytes = sizeof(uint32_t) * mw.n;
       if (f.read((uint8_t*)&refs[r], bytes) != bytes) { error = "short refs"; f.close(); unload(); return false; }
       mw.minX = mw.minY = INT16_MAX;
@@ -130,6 +163,7 @@ class OsmMap {
       }
       r += mw.n;
     }
+    if (r != hdr.refCount) { error = "ref count mismatch"; f.close(); unload(); return false; }
     f.close();
     loaded = true;
     error = "";
@@ -163,7 +197,7 @@ class OsmMap {
 
   // Walk the route from `start` until `metres` have been covered.
   int32_t lookahead(int32_t start, float metres) const {
-    if (start < 0) return -1;
+    if (!loaded || start < 0 || uint32_t(start) >= hdr.nodeCount) return -1;
     int32_t cur = start;
     float walked = 0;
     for (int guard = 0; guard < 20000; guard++) {
